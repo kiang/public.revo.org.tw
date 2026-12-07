@@ -2,19 +2,22 @@
 """
 Fast Taiwan Solar Crawler using concurrent requests + adaptive grid refinement.
 
+Outputs:
+  data/raw/taiwan_solar_all.json   — raw API data
+  data/geojson/taiwan_solar_all.geojson — GeoJSON (same format as convert.php)
+  data/processed/taiwan_solar_all.csv   — CSV export
+
 Optimizations over crawl.php:
 1. No pre-request needed (GetOnePointByQuery is unnecessary)
 2. Concurrent requests via ThreadPoolExecutor (default 5 workers)
 3. Adaptive subdivision: when a cell hits the ~50-result API cap,
    automatically subdivides into 4 smaller cells to capture all points
-4. Update mode: only re-fetches cells that previously had data
-5. No external dependencies — stdlib only
+4. No external dependencies — stdlib only
 """
 
 import argparse
 import csv
 import json
-import sys
 import threading
 import time
 import urllib.request
@@ -74,23 +77,6 @@ def generate_grid(step=BASE_STEP):
     return coords
 
 
-def load_existing_data():
-    if DATA_FILE.exists():
-        data = json.loads(DATA_FILE.read_text())
-        if data and "points" in data:
-            return data["points"]
-    return []
-
-
-def get_populated_grid_keys(points, step=BASE_STEP):
-    keys = set()
-    for p in points:
-        lat = round(float(p["y"]) // step * step, 4)
-        lng = round(float(p["x"]) // step * step, 4)
-        keys.add(f"{lat},{lng}")
-    return keys
-
-
 def fetch_points(lng, lat, radius):
     payload = json.dumps({"Mode": 3, "X": str(lng), "Y": str(lat), "Radius": str(radius)}).encode()
     req = urllib.request.Request(API_URL, data=payload, headers=HEADERS, method="POST")
@@ -138,23 +124,14 @@ def fetch_cell(cell, all_point_ids, depth=0):
     return new_points
 
 
-def crawl(update_mode=False, concurrency=5, delay=0.2):
-    log("Starting fast crawl")
-    existing = load_existing_data()
-    all_point_ids = {p["pointId"] for p in existing if p.get("pointId")}
-    log(f"Loaded {len(existing)} existing points ({len(all_point_ids)} unique IDs)")
+def crawl(concurrency=5):
+    log("Starting fresh full crawl")
 
     grid = generate_grid()
-    total_grid = len(grid)
+    log(f"Full crawl: {len(grid)} grid cells")
 
-    if update_mode:
-        populated = get_populated_grid_keys(existing)
-        grid = [c for c in grid if f"{c['lat']},{c['lng']}" in populated]
-        log(f"Update mode: {len(grid)} populated cells out of {total_grid}")
-    else:
-        log(f"Full crawl: {total_grid} grid cells")
-
-    all_new_points = []
+    all_point_ids = set()
+    all_points = []
     completed = 0
 
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
@@ -167,17 +144,17 @@ def crawl(update_mode=False, concurrency=5, delay=0.2):
                 log(f"  Cell error: {e}")
                 pts = []
             if pts:
-                all_new_points.extend(pts)
+                all_points.extend(pts)
             if completed % 20 == 0 or completed == len(grid):
-                log(f"Progress: {completed}/{len(grid)} cells, total new: {len(all_new_points)}")
+                log(f"Progress: {completed}/{len(grid)} cells, total points: {len(all_points)}")
             if completed % 100 == 0:
-                save_data(deduplicate(existing + all_new_points))
+                save_data(all_points)
 
-    all_points = deduplicate(existing + all_new_points)
+    all_points = deduplicate(all_points)
     save_data(all_points)
-    export_csv(all_points)
     export_geojson(all_points)
-    log(f"Done. Total: {len(all_points)} points ({len(all_new_points)} new this run)")
+    export_csv(all_points)
+    log(f"Done. Total: {len(all_points)} unique points")
     show_summary(all_points)
 
 
@@ -203,31 +180,6 @@ def save_data(points):
     DATA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def export_csv(points):
-    CSV_FILE.parent.mkdir(parents=True, exist_ok=True)
-    headers = [
-        "pointId", "id", "name", "countryId", "townId", "address",
-        "longitude", "latitude", "categoryId", "seq",
-        "installer_name", "status", "renewable_type", "equipment_type",
-        "location_type", "capacity_kw",
-    ]
-    with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(headers)
-        for p in points:
-            info = extract_installer_info(p)
-            w.writerow([
-                p.get("pointId", ""), p.get("id", ""), p.get("name", ""),
-                p.get("countryId", ""), p.get("townId", ""), p.get("address", ""),
-                p.get("x", ""), p.get("y", ""), p.get("categoryId", ""),
-                p.get("seq", ""),
-                info.get("installer_name", ""), info.get("status", ""),
-                info.get("renewable_type", ""), info.get("equipment_type", ""),
-                info.get("location_type", ""), info.get("capacity", ""),
-            ])
-    log(f"Exported CSV: {CSV_FILE}")
-
-
 def export_geojson(points):
     GEOJSON_FILE.parent.mkdir(parents=True, exist_ok=True)
     features = []
@@ -237,26 +189,76 @@ def export_geojson(points):
         except (KeyError, ValueError, TypeError):
             continue
         info = extract_installer_info(p)
+        cap = info.get("capacity")
+        try:
+            cap_kw = float(cap) if cap else None
+        except (ValueError, TypeError):
+            cap_kw = None
         features.append({
             "type": "Feature",
             "geometry": {"type": "Point", "coordinates": [lng, lat]},
             "properties": {
                 "pointId": p.get("pointId"),
+                "id": p.get("id"),
                 "name": p.get("name"),
                 "address": p.get("address"),
                 "countryId": p.get("countryId"),
                 "townId": p.get("townId"),
+                "village": p.get("village"),
+                "neighborhood": p.get("neighborhood"),
+                "region": p.get("region"),
+                "categoryId": p.get("categoryId"),
+                "dTypeId": p.get("dTypeId"),
+                "coordSysId": p.get("coordSysId"),
+                "seq": p.get("seq"),
                 "installer_name": info.get("installer_name"),
                 "status": info.get("status"),
-                "capacity_kw": info.get("capacity"),
                 "renewable_type": info.get("renewable_type"),
                 "equipment_type": info.get("equipment_type"),
                 "location_type": info.get("location_type"),
+                "capacity_kw": cap_kw,
+                "emergency_contact": info.get("emergency_contact"),
+                "original_group_content": p.get("groupContent"),
             },
         })
-    geojson = {"type": "FeatureCollection", "features": features}
-    GEOJSON_FILE.write_text(json.dumps(geojson, ensure_ascii=False))
+    geojson = {
+        "type": "FeatureCollection",
+        "metadata": {
+            "generated": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "total_installations": len(features),
+            "source": "REVO GraphicAPI",
+            "original_timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        },
+        "features": features,
+    }
+    GEOJSON_FILE.write_text(json.dumps(geojson, ensure_ascii=False, indent=4))
     log(f"Exported GeoJSON: {GEOJSON_FILE} ({len(features)} features)")
+
+
+def export_csv(points):
+    CSV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    headers = [
+        "pointId", "id", "name", "countryId", "townId", "address",
+        "longitude", "latitude", "categoryId", "seq",
+        "installer_name", "status", "renewable_type", "equipment_type",
+        "location_type", "capacity_kw", "emergency_contact",
+    ]
+    with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(headers)
+        for p in points:
+            info = extract_installer_info(p)
+            cap = info.get("capacity", "")
+            w.writerow([
+                p.get("pointId", ""), p.get("id", ""), p.get("name", ""),
+                p.get("countryId", ""), p.get("townId", ""), p.get("address", ""),
+                p.get("x", ""), p.get("y", ""), p.get("categoryId", ""),
+                p.get("seq", ""),
+                info.get("installer_name", ""), info.get("status", ""),
+                info.get("renewable_type", ""), info.get("equipment_type", ""),
+                info.get("location_type", ""), cap, info.get("emergency_contact", ""),
+            ])
+    log(f"Exported CSV: {CSV_FILE}")
 
 
 def extract_installer_info(point):
@@ -273,7 +275,8 @@ def extract_installer_info(point):
             info["renewable_type"] = d.get("再生能源類別", "")
             info["equipment_type"] = d.get("設備型別", "")
             info["location_type"] = d.get("設置位置", "")
-            info["capacity"] = d.get("商轉容量", "")
+            info["capacity"] = d.get("裝置容量", "") or d.get("商轉容量", "")
+            info["emergency_contact"] = d.get("緊急聯絡人", "")
             break
     return info
 
@@ -307,10 +310,8 @@ def show_summary(points):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fast Taiwan Solar Crawler")
-    parser.add_argument("-u", "--update", action="store_true", help="Only refetch cells with existing data")
     parser.add_argument("-c", "--concurrency", type=int, default=5, help="Max concurrent requests (default: 5)")
-    parser.add_argument("-d", "--delay", type=float, default=0.2, help="Delay between batches in seconds (default: 0.2)")
     args = parser.parse_args()
 
-    log(f"Config: update={args.update}, concurrency={args.concurrency}, delay={args.delay}s")
-    crawl(update_mode=args.update, concurrency=args.concurrency, delay=args.delay)
+    log(f"Config: concurrency={args.concurrency}")
+    crawl(concurrency=args.concurrency)

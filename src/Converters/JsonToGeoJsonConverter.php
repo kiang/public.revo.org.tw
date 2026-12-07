@@ -132,7 +132,7 @@ class SolarToGeoJSON {
                         $info['renewable_type'] = $valueData['再生能源類別'] ?? null;
                         $info['equipment_type'] = $valueData['設備型別'] ?? null;
                         $info['location_type'] = $valueData['設置位置'] ?? null;
-                        $info['capacity'] = $valueData['商轉容量'] ?? null;
+                        $info['capacity'] = $valueData['裝置容量'] ?? $valueData['商轉容量'] ?? null;
                         break; // Use first valid entry
                     }
                 }
